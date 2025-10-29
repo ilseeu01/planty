@@ -14,8 +14,8 @@
 #include <time.h>
 
 /************ Wi-Fi ************/
-const char* WIFI_SSID = "plant";
-const char* WIFI_PASS = "012345678";
+const char* WIFI_SSID = "VCL";
+const char* WIFI_PASS = "$vcl0722";
 
 /************ 고정 IP 설정 ************/
 // 핫스팟(172.20.10.x) 사용 시 설정
@@ -47,13 +47,27 @@ int SOIL2_WET_RAW = 1490;
 BH1750 lightMeter;     // 0x23
 Adafruit_AHTX0 aht;    // 0x38
 
-/************ 누적 광량(적분) ************/
-const uint32_t SAMPLE_PERIOD_MS = 3600000UL; // 1시간 적분(원하면 더 짧게)
+/************ 누적 광량(1시간 평균 기반) ************/
+const uint32_t SAMPLE_INTERVAL_MS = 60000UL;  // 1분마다 샘플링
+const int SAMPLES_PER_HOUR = 60;              // 1시간당 60개 샘플
 unsigned long nextSampleMs = 0;
-double luxh_total = 0.0;   // 누적 lux·h (전체)
-double luxh_today = 0.0;   // 오늘 lux·h
-double last_lux   = NAN;
-int last_yday = -1;
+
+// 1시간 평균 계산용 버퍼
+float luxSamples[60];  // 최대 60개 샘플 저장
+int luxSampleCount = 0;
+
+// 24시간 평균 저장 (정시 기준)
+float hourlyAverage[24];  // 0~23시까지 각 시간대별 평균
+
+// 7일 누적광량 저장
+float dailyTotal[7];      // 0~6일까지 하루 총 광량
+int currentDay = 0;       // 0~6 순환
+int lastHour = -1;        // 마지막 처리한 시간
+int last_yday = -1;       // 날짜 변경 감지용
+
+double luxh_total_7days = 0.0;  // 7일간 누적 합계
+double luxh_today = 0.0;        // 오늘 누적광량
+double last_lux = NAN;          // 실시간 표시용
 
 /************ 샘플링 ON/OFF (이것만) ************/
 Preferences prefs;
@@ -88,31 +102,102 @@ int currentYearDay() {
   return tinfo.tm_yday;
 }
 
+int currentHour() {
+  time_t now = time(nullptr);
+  if (now < 100000) return -1;
+  struct tm tinfo;
+  localtime_r(&now, &tinfo);
+  return tinfo.tm_hour;  // 0~23
+}
+
 void checkMidnightReset() {
   int yday = currentYearDay();
   if (yday < 0) return;
   if (last_yday < 0) last_yday = yday;
   if (yday != last_yday) {
+    // 오늘 데이터를 dailyTotal에 저장
+    dailyTotal[currentDay] = luxh_today;
+
+    // 다음 날로 이동
+    currentDay = (currentDay + 1) % 7;
+
+    // 8일째가 되면 가장 오래된 날 데이터 제거
+    luxh_total_7days = 0.0;
+    for (int i = 0; i < 7; i++) {
+      luxh_total_7days += dailyTotal[i];
+    }
+
+    // 오늘 데이터 초기화
     luxh_today = 0.0;
+    for (int i = 0; i < 24; i++) {
+      hourlyAverage[i] = 0.0;
+    }
+
     last_yday = yday;
+
+    // NVS 저장
     prefs.putDouble("luxh_today", luxh_today);
+    prefs.putDouble("luxh_7days", luxh_total_7days);
     prefs.putInt("last_yday", last_yday);
-    Serial.println("[Integrate] New day → luxh_today reset");
+    prefs.putInt("current_day", currentDay);
+
+    Serial.printf("[Integrate] New day → luxh_today reset, 7-day total=%.4f\n", luxh_total_7days);
   }
 }
 
-// lux 적분(샘플링 ON일 때만 호출)
-void integrateLuxHourly() {
+// 1분마다 샘플 수집
+void collectLuxSample() {
   float lux = lightMeter.readLightLevel();
-  last_lux = lux;
-  const double hours = (double)SAMPLE_PERIOD_MS / 3600000.0;
-  double inc = lux * hours;   // lux·h
-  luxh_total += inc;
-  luxh_today += inc;
-  prefs.putDouble("luxh_total", luxh_total);
-  prefs.putDouble("luxh_today", luxh_today);
-  Serial.printf("[Integrate] lux=%.2f  +%.4f → total=%.4f, today=%.4f\n",
-                lux, inc, luxh_total, luxh_today);
+  last_lux = lux;  // 실시간 표시용
+
+  // 샘플 버퍼에 추가
+  if (luxSampleCount < SAMPLES_PER_HOUR) {
+    luxSamples[luxSampleCount] = lux;
+    luxSampleCount++;
+    Serial.printf("[Sample] lux=%.2f, count=%d/60\n", lux, luxSampleCount);
+  }
+}
+
+// 정시마다 1시간 평균 계산 및 누적
+void processHourlyAverage() {
+  int hour = currentHour();
+  if (hour < 0) return;
+
+  // 정시가 바뀌었을 때만 처리
+  if (hour != lastHour && luxSampleCount > 0) {
+    // 1시간 평균 계산
+    float sum = 0.0;
+    for (int i = 0; i < luxSampleCount; i++) {
+      sum += luxSamples[i];
+    }
+    float avgLux = sum / luxSampleCount;
+
+    // 이전 시간대 인덱스 (현재가 14시면 13시 데이터를 처리)
+    int prevHour = (hour == 0) ? 23 : hour - 1;
+    hourlyAverage[prevHour] = avgLux;
+
+    // 오늘 누적광량에 추가 (lux·h)
+    luxh_today += avgLux;
+
+    // 7일 총 누적 재계산
+    luxh_total_7days = luxh_today;
+    for (int i = 0; i < 7; i++) {
+      if (i != currentDay) {
+        luxh_total_7days += dailyTotal[i];
+      }
+    }
+
+    // NVS 저장
+    prefs.putDouble("luxh_today", luxh_today);
+    prefs.putDouble("luxh_7days", luxh_total_7days);
+
+    Serial.printf("[Hourly] %02d:00 avg=%.2f lux → today=%.4f, 7days=%.4f\n",
+                  prevHour, avgLux, luxh_today, luxh_total_7days);
+
+    // 버퍼 초기화
+    luxSampleCount = 0;
+    lastHour = hour;
+  }
 }
 
 // 참고: 태양광 가정 k=54 → DLI(mol m^-2 d^-1) ≈ lux·h * (0.0036 / k)
@@ -174,8 +259,9 @@ const char HTML_PAGE[] PROGMEM = R"HTML(
       <div class="val"><span id="hum">--</span><span class="unit"> %RH</span></div>
     </div>
     <div class="card">
-      <div>누적 광량(총)</div>
-      <div class="val"><span id="luxh_total">--</span><span class="unit"> lux·h</span></div>
+      <div>누적 광량 (7일간)</div>
+      <div class="val"><span id="luxh_total_7days">--</span><span class="unit"> lux·h</span></div>
+      <div class="sub"><small>7일 후 자동 초기화</small></div>
     </div>
     <div class="card">
       <div>누적 광량(오늘)</div>
@@ -207,7 +293,7 @@ async function refresh(){
     document.getElementById('lastLux').textContent  = (j.last_lux ?? '--');
     document.getElementById('temp').textContent     = (j.temp_c ?? '--');
     document.getElementById('hum').textContent      = (j.rh_pct ?? '--');
-    document.getElementById('luxh_total').textContent = (j.luxh_total ?? '--');
+    document.getElementById('luxh_total_7days').textContent = (j.luxh_total_7days ?? '--');
     document.getElementById('luxh_today').textContent = (j.luxh_today ?? '--');
     document.getElementById('dli').textContent      = (j.dli_today_mol_m2 ?? '--');
   }catch(e){ console.log(e); }
@@ -263,7 +349,7 @@ void handleApi(){
     json += "\"temp_c\":null,\"rh_pct\":null,";
   }
   json += "\"last_lux\":" + String(isnan(last_lux)?-1:last_lux, 2) + ",";
-  json += "\"luxh_total\":" + String(luxh_total, 4) + ",";
+  json += "\"luxh_total_7days\":" + String(luxh_total_7days, 4) + ",";
   json += "\"luxh_today\":" + String(luxh_today, 4) + ",";
   json += "\"dli_today_mol_m2\":" + String(dli_today, 4);
   json += "}";
@@ -357,11 +443,21 @@ void setup() {
 
   prefs.begin("plant", false);
   EN_SAMPLING = prefs.getBool("en_sample", true);
-  luxh_total  = prefs.getDouble("luxh_total", 0.0);
+  luxh_total_7days = prefs.getDouble("luxh_7days", 0.0);
   luxh_today  = prefs.getDouble("luxh_today", 0.0);
   last_yday   = prefs.getInt("last_yday", -1);
-  Serial.printf("[NVS] sampling=%s, total=%.4f, today=%.4f, yday=%d\n",
-                EN_SAMPLING ? "ON":"OFF", luxh_total, luxh_today, last_yday);
+  currentDay  = prefs.getInt("current_day", 0);
+
+  // 배열 초기화
+  for (int i = 0; i < 60; i++) luxSamples[i] = 0.0;
+  for (int i = 0; i < 24; i++) hourlyAverage[i] = 0.0;
+  for (int i = 0; i < 7; i++) dailyTotal[i] = 0.0;
+
+  luxSampleCount = 0;
+  lastHour = currentHour();
+
+  Serial.printf("[NVS] sampling=%s, 7days=%.4f, today=%.4f, yday=%d, day=%d\n",
+                EN_SAMPLING ? "ON":"OFF", luxh_total_7days, luxh_today, last_yday, currentDay);
 
   server.on("/", handleRoot);
   server.on("/api/sensors", handleApi);
@@ -369,7 +465,7 @@ void setup() {
   server.begin();
   Serial.println("HTTP server started");
 
-  nextSampleMs = millis() + SAMPLE_PERIOD_MS;
+  nextSampleMs = millis() + SAMPLE_INTERVAL_MS;  // 1분 후 첫 샘플링
 }
 
 void loop() {
@@ -377,12 +473,15 @@ void loop() {
   checkMidnightReset();
   pollButton();
 
-  // 샘플링이 ON일 때만 누적광량 적분 수행
+  // 샘플링이 ON일 때만 1분마다 샘플 수집
   if (EN_SAMPLING) {
     unsigned long nowMs = millis();
     if ((long)(nowMs - nextSampleMs) >= 0) {
-      integrateLuxHourly();
-      nextSampleMs += SAMPLE_PERIOD_MS;
+      collectLuxSample();
+      nextSampleMs += SAMPLE_INTERVAL_MS;  // 다음 1분 후
     }
   }
+
+  // 정시마다 1시간 평균 계산 (샘플링 상태와 무관하게 체크)
+  processHourlyAverage();
 }
